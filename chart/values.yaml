@@ -130,7 +130,7 @@ agents:
 
 postgres:
   enabled: false
-  image: postgres:18
+  image: postgres:19
   password: mysecret
   database: postgres
   user: postgres
