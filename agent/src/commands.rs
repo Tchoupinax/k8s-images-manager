@@ -5,8 +5,6 @@ use std::process::{Command, Stdio};
 
 use crate::api::ImageInfo;
 
-const FAKE_ANSWER: &str = r#"{"images":[{"id":"aa5e3ebc0dfed","repoTags":["this_is_a_fake_image:1.13.1"],"size":"23600000"}]}"#;
-
 #[derive(Debug, Deserialize)]
 struct CrictlImages {
     #[serde(default)]
@@ -24,17 +22,20 @@ struct CrictlImage {
 }
 
 pub fn execute_list_image_command() -> Result<String, std::io::Error> {
-    match Command::new("/usr/local/bin/crictl-images").output()
-    {
-        Ok(output) => {
-            if !output.status.success() {
-                return Ok(FAKE_ANSWER.to_string());
-            }
+    list_images_with("/usr/local/bin/crictl-images")
+}
 
-            Ok(String::from_utf8_lossy(&output.stdout).to_string())
-        }
-        Err(_) => Ok(FAKE_ANSWER.to_string()),
+fn list_images_with(program: &str) -> Result<String, std::io::Error> {
+    let output = Command::new(program).output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "{program} failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
+
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 pub fn parse_images(output: &str) -> Vec<ImageInfo> {
@@ -237,6 +238,12 @@ mod tests {
         let images = parse_images(json);
 
         assert_eq!(images[0].size, "2.0KB");
+    }
+
+    #[test]
+    fn list_images_fails_when_the_command_fails() {
+        assert!(list_images_with("false").is_err());
+        assert!(list_images_with("/does/not/exist").is_err());
     }
 
     #[test]

@@ -28,7 +28,7 @@ Disk, copies, and registries, plus a history of how the cluster footprint moves.
 
 ## Install
 
-The agent is a DaemonSet. It is not privileged and it does not run as root. It uses the host network so the hostname it reports is the node name, and it mounts the containerd socket. On k3s that socket is `/run/k3s/containerd/containerd.sock`.
+The agent is a DaemonSet. It is not privileged and it does not run as root. It uses the host network so the hostname it reports is the node name, and it mounts the directory of the containerd socket (read-only), so it finds the new socket after a k3s restart. On k3s that socket is `/run/k3s/containerd/containerd.sock`.
 
 ### Containerd group
 
@@ -54,6 +54,15 @@ docker exec k3d-k8s-images-manager-server-0 stat -c '%g' /run/k3s/containerd/con
 ```
 
 If `stat` shows `0 root 660`, the socket is still owned by the root group. The Ansible role covers that case on production nodes.
+
+k3s recreates the socket as `root:root` each time it starts. To keep the group, set it in containerd on every node, in `/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/socket-group.toml`. It applies at the next k3s start:
+
+```toml
+version = 3
+
+[grpc]
+  gid = 989
+```
 
 ### Helm
 
