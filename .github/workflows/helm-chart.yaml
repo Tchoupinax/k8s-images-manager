@@ -59,7 +59,7 @@ jobs:
         useOCIRegistry: true
         registry-url: oci://ghcr.io/tchoupinax
         username: Tchoupinax
-        access-token: ${{ secrets.OCI_PUSH_PASSWORD }}
+        access-token: ${{ secrets.GITHUB_TOKEN }}
         force: true
         chart-folder: chart
         update-dependencies: false
