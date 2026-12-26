@@ -8542,8 +8542,8 @@ snapshots:
   '@stylistic/eslint-plugin@6.1.0(eslint@10.13.0(jiti@2.7.0)(supports-color@10.2.2))':
     dependencies:
       '@eslint-community/eslint-utils': 4.10.1(eslint@10.13.0(jiti@2.7.0)(supports-color@10.2.2))
-      '@typescript-eslint/types': 8.74.0
-      '@typescript-eslint/visitor-keys': 8.74.0
+      '@typescript-eslint/types': 8.77.0
+      '@typescript-eslint/visitor-keys': 8.77.0
       espree: 11.2.0
       picomatch: 4.0.7
     optionalDependencies:
