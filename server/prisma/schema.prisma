@@ -17,6 +17,7 @@ model Node {
   updatedAt DateTime         @updatedAt @map("updated_at")
   images    Image[]
   pullAcks  PendingPullAck[]
+  deletions PendingDeletion[]
 
   @@map("nodes")
 }
@@ -35,11 +36,14 @@ model Image {
 }
 
 model PendingDeletion {
-  id         String   @id @default(uuid())
+  id         String @id @default(uuid())
+  nodeId     String @map("node_id")
+  node       Node   @relation(fields: [nodeId], references: [id], onDelete: Cascade)
   repository String
   tag        String
+  digest     String
 
-  @@unique([repository, tag])
+  @@unique([nodeId, repository, tag, digest])
   @@map("pending_deletions")
 }
 

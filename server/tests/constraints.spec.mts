@@ -198,20 +198,15 @@ describe("e2e API constraints", () => {
         });
         expect(registerRes.statusCode).toBe(200);
         const body = JSON.parse(registerRes.payload ?? "{}") as {
-          deletions: Array<{ repository: string; tag: string }>;
+          deletions: Array<{ repository: string; tag: string; digest: string }>;
         };
         expect(body.deletions).toEqual([
-          { repository: image.repository, tag: image.tag },
+          { repository: image.repository, tag: image.tag, digest: image.digest },
         ]);
 
         expect(
-          await prisma.pendingDeletion.findUnique({
-            where: {
-              repository_tag: {
-                repository: image.repository,
-                tag: image.tag,
-              },
-            },
+          await prisma.pendingDeletion.findFirst({
+            where: { repository: image.repository, tag: image.tag },
           }),
         ).not.toBeNull();
       });

@@ -20,10 +20,17 @@ pub struct ImageCommand {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct ImageDeletion {
+    pub repository: String,
+    pub tag: String,
+    pub digest: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ServerResponse {
     pub ok: bool,
     #[serde(default)]
-    pub deletions: Vec<ImageCommand>,
+    pub deletions: Vec<ImageDeletion>,
     #[serde(default)]
     pub pulls: Vec<ImageCommand>,
 }
@@ -66,19 +73,12 @@ pub async fn send_to_server(
             body.pulls.len()
         );
 
-        for deletion in body.deletions {
-            info!(
-                "Deletion requested for image {}:{}",
-                deletion.repository, deletion.tag
-            );
-            if let Err(e) =
-                commands::execute_remove_image_command(&deletion.repository, &deletion.tag)
-            {
-                error!(
-                    "Error while trying to remove image {}:{} - {}",
-                    deletion.repository, deletion.tag, e
-                );
+        match commands::execute_remove_images_command(body.deletions) {
+            Ok(settled) if !settled.is_empty() => {
+                send_ack(&client, &hostname, &base_url, "/api/images/deletion/ack", &settled).await;
             }
+            Ok(_) => {}
+            Err(e) => error!("Error while trying to remove images: {}", e),
         }
 
         let mut acked_pulls: Vec<ImageCommand> = Vec::new();
@@ -99,7 +99,7 @@ pub async fn send_to_server(
         }
 
         if !acked_pulls.is_empty() {
-            ack_pulls(&client, &hostname, &base_url, &acked_pulls).await;
+            send_ack(&client, &hostname, &base_url, "/api/images/pull/ack", &acked_pulls).await;
         }
     } else {
         error!("Failed to send data: {}", response.status());
@@ -108,31 +108,33 @@ pub async fn send_to_server(
     Ok(())
 }
 
-async fn ack_pulls(
+async fn send_ack<T: Serialize>(
     client: &Client,
     hostname: &str,
     base_url: &str,
-    pulls: &[ImageCommand],
+    path: &str,
+    commands: &[T],
 ) {
-    let server_url = format!("{base_url}/api/images/pull/ack");
+    let server_url = format!("{base_url}{path}");
     match client
         .post(server_url)
         .header("hostname", hostname)
-        .json(pulls)
+        .json(commands)
         .send()
         .await
     {
         Ok(response) if response.status().is_success() => {
             info!(
-                "Acknowledged {} pull command(s) to server",
-                pulls.len()
+                "Acknowledged {} command(s) on {}",
+                commands.len(),
+                path
             );
         }
         Ok(response) => {
-            error!("Failed to acknowledge pulls: {}", response.status());
+            error!("Failed to acknowledge on {}: {}", path, response.status());
         }
         Err(e) => {
-            error!("Failed to acknowledge pulls: {}", e);
+            error!("Failed to acknowledge on {}: {}", path, e);
         }
     }
 }

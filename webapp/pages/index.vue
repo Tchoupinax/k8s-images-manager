@@ -18,7 +18,7 @@
           variant="danger"
           :loading="isCleaning"
           :disabled="!allImages.length"
-          @click="onCleanAll()"
+          @click="cleanModalOpen = true"
         >
           <IconTrash />
         </UiButton>
@@ -434,6 +434,31 @@
         </table>
       </div>
     </section>
+
+    <UiModal
+      v-model:open="cleanModalOpen"
+      title="Clean every node"
+    >
+      <p class="text-sm text-slate-600">
+        This removes every image from every node, whatever the filters.
+        Images used by a running container are kept.
+      </p>
+      <template #footer>
+        <UiButton
+          label="Cancel"
+          variant="ghost"
+          @click="cleanModalOpen = false"
+        />
+        <UiButton
+          label="Clean"
+          variant="danger"
+          :loading="isCleaning"
+          @click="onCleanAll()"
+        >
+          <IconTrash />
+        </UiButton>
+      </template>
+    </UiModal>
   </div>
 </template>
 
@@ -589,6 +614,7 @@ const toggleSort = (field: "name" | "size" | "nodes") => {
 const deletingKey = ref<string | null>(null);
 const pullingKey = ref<string | null>(null);
 const isCleaning = ref(false);
+const cleanModalOpen = ref(false);
 
 const makeImageKey = (image: RemovableImage) =>
   `${image.repository}:${image.tag}:${image.digest ?? ""}`;
@@ -642,9 +668,11 @@ const onRemoveImage = async (image: RemovableImage) => {
 
   deletingKey.value = makeImageKey(image);
   try {
+    const untagged = isNoneLabel(image.repository) || isNoneLabel(image.tag);
     const url = serverEndpointUrl("/api/images", $config.public.serverEndpoint, {
       repository: image.repository,
       tag: image.tag,
+      ...(untagged && image.digest && { digest: image.digest }),
     });
 
     const res = await fetch(url.toString(), { method: "DELETE" });
@@ -656,9 +684,10 @@ const onRemoveImage = async (image: RemovableImage) => {
     toast.add({
       severity: "success",
       summary: "Removal requested",
-      detail: `Removing ${displayImageRepository(image)} on all nodes`,
+      detail: `Removing ${displayImageRepository(image)} on all nodes, except where it is in use`,
       life: 3500,
     });
+    await refresh();
   } catch (e) {
     if (e instanceof Error) {
       toast.add({
@@ -689,9 +718,10 @@ const onCleanAll = async () => {
     toast.add({
       severity: "success",
       summary: "Clean requested",
-      detail: "Removing every image on every node",
+      detail: "Removing every unused image on every node",
       life: 4000,
     });
+    await refresh();
   } catch (e) {
     if (e instanceof Error) {
       toast.add({
@@ -702,6 +732,7 @@ const onCleanAll = async () => {
       });
     }
   } finally {
+    cleanModalOpen.value = false;
     isCleaning.value = false;
   }
 };
