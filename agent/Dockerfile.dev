@@ -43,9 +43,11 @@ RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
 COPY agent/scripts/crictl-images /usr/local/bin/crictl-images
 COPY agent/scripts/crictl-rmi /usr/local/bin/crictl-rmi
 COPY agent/scripts/crictl-pull /usr/local/bin/crictl-pull
+COPY agent/scripts/crictl-ps /usr/local/bin/crictl-ps
+COPY agent/scripts/crictl-sandboxes /usr/local/bin/crictl-sandboxes
 
-RUN chmod 755 /usr/local/bin/crictl-images /usr/local/bin/crictl-rmi /usr/local/bin/crictl-pull \
- && chown root:root /usr/local/bin/crictl-images /usr/local/bin/crictl-rmi /usr/local/bin/crictl-pull
+RUN chmod 755 /usr/local/bin/crictl-images /usr/local/bin/crictl-rmi /usr/local/bin/crictl-pull /usr/local/bin/crictl-ps /usr/local/bin/crictl-sandboxes \
+ && chown root:root /usr/local/bin/crictl-images /usr/local/bin/crictl-rmi /usr/local/bin/crictl-pull /usr/local/bin/crictl-ps /usr/local/bin/crictl-sandboxes
 
 COPY --from=builder /out/k8s-images-manager-agent /usr/bin/k8s-images-manager-agent/k8s-images-manager-agent
 

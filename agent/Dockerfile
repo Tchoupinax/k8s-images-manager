@@ -33,9 +33,11 @@ RUN apt-get update \
 COPY scripts/crictl-images /usr/local/bin/crictl-images
 COPY scripts/crictl-rmi /usr/local/bin/crictl-rmi
 COPY scripts/crictl-pull /usr/local/bin/crictl-pull
+COPY scripts/crictl-ps /usr/local/bin/crictl-ps
+COPY scripts/crictl-sandboxes /usr/local/bin/crictl-sandboxes
 
-RUN chmod 755 /usr/local/bin/crictl-images /usr/local/bin/crictl-rmi /usr/local/bin/crictl-pull \
- && chown root:root /usr/local/bin/crictl-images /usr/local/bin/crictl-rmi /usr/local/bin/crictl-pull
+RUN chmod 755 /usr/local/bin/crictl-images /usr/local/bin/crictl-rmi /usr/local/bin/crictl-pull /usr/local/bin/crictl-ps /usr/local/bin/crictl-sandboxes \
+ && chown root:root /usr/local/bin/crictl-images /usr/local/bin/crictl-rmi /usr/local/bin/crictl-pull /usr/local/bin/crictl-ps /usr/local/bin/crictl-sandboxes
 
 COPY ${TARGETPLATFORM} /usr/bin/k8s-images-manager-agent
 

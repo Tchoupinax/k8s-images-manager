@@ -35,33 +35,57 @@ type ImageCommand = {
   tag: string;
 };
 
+type ImageDeletion = ImageCommand & { digest: string };
+
+const NONE = "<none>";
+
 function imageKey(repository: string, tag: string): string {
   return `${repository}:${tag}`;
 }
 
-async function queueImageDeletion(
+function isImageDeletion(value: unknown): value is ImageDeletion {
+  const command = value as Partial<Record<keyof ImageDeletion, unknown>> | null;
+  return (
+    typeof command?.repository === "string" &&
+    typeof command.tag === "string" &&
+    typeof command.digest === "string"
+  );
+}
+
+/** Queues one deletion per node that holds the image. Returns the number of unique images. */
+async function queueImageDeletions(
   prisma: PrismaClient,
-  repository: string,
-  tag: string,
-) {
-  await prisma.pendingPullAck.deleteMany({
-    where: { repository, tag },
-  });
-  await prisma.pendingPull.deleteMany({
-    where: { repository, tag },
-  });
+  where: Partial<ImageDeletion>,
+): Promise<number> {
+  return await prisma.$transaction(async tx => {
+    const images = await tx.image.findMany({ where });
+    const unique = new Map(
+      images.map(({ repository, tag }) => [
+        imageKey(repository, tag),
+        { repository, tag },
+      ]),
+    );
 
-  await prisma.pendingDeletion.upsert({
-    where: {
-      repository_tag: { repository, tag },
-    },
-    create: { repository, tag },
-    update: {},
-  });
+    await tx.pendingDeletion.createMany({
+      data: images.map(({ nodeId, repository, tag, digest }) => ({
+        nodeId,
+        repository,
+        tag,
+        digest,
+      })),
+      skipDuplicates: true,
+    });
+    const sameNames = { OR: [...unique.values()] };
+    await tx.pendingPullAck.deleteMany({ where: sameNames });
+    await tx.pendingPull.deleteMany({ where: sameNames });
+    await tx.image.deleteMany({ where });
 
-  await prisma.image.deleteMany({
-    where: { repository, tag },
+    return unique.size;
   });
+}
+
+function deletionKey({ repository, tag, digest }: ImageDeletion): string {
+  return `${imageKey(repository, tag)}@${digest}`;
 }
 
 async function recordPullAck(
@@ -154,8 +178,29 @@ export function router(fastify: FastifyInstance) {
 
         await runMaintenance(prisma);
 
-        const [deletions, pulls, acks] = await Promise.all([
-          prisma.pendingDeletion.findMany(),
+        // The node no longer has these images: their deletion is done.
+        const reportedImages = new Set(
+          payload.map(img =>
+            deletionKey({
+              repository: img.repository ?? "",
+              tag: img.tag ?? "",
+              digest: img.digest ?? "",
+            }),
+          ),
+        );
+        const queued = await prisma.pendingDeletion.findMany({
+          where: { nodeId: node.id },
+        });
+        const deletions = queued.filter(d => reportedImages.has(deletionKey(d)));
+        await prisma.pendingDeletion.deleteMany({
+          where: {
+            id: {
+              in: queued.filter(d => !deletions.includes(d)).map(d => d.id),
+            },
+          },
+        });
+
+        const [pulls, acks] = await Promise.all([
           prisma.pendingPull.findMany(),
           prisma.pendingPullAck.findMany({
             where: { nodeId: node.id },
@@ -183,9 +228,10 @@ export function router(fastify: FastifyInstance) {
           .header("Content-Type", "application/json; charset=utf-8")
           .send({
             ok: true,
-            deletions: deletions.map((d): ImageCommand => ({
+            deletions: deletions.map((d): ImageDeletion => ({
               repository: d.repository,
               tag: d.tag,
+              digest: d.digest,
             })),
             pulls: pullsForNode.map((p): ImageCommand => ({
               repository: p.repository,
@@ -243,9 +289,10 @@ export function router(fastify: FastifyInstance) {
 
       app.delete("/images", async (request, reply) => {
         const prisma = request.server.prisma;
-        const { repository, tag } = request.query as {
+        const { repository, tag, digest } = request.query as {
           repository?: string;
           tag?: string;
+          digest?: string;
         };
 
         if (!repository || !tag) {
@@ -256,7 +303,20 @@ export function router(fastify: FastifyInstance) {
           return;
         }
 
-        await queueImageDeletion(prisma, repository, tag);
+        // Every untagged image shares the same "<none>" name.
+        if (!digest && (repository === NONE || tag === NONE)) {
+          validationErrorsTotal.inc({ route: "/api/images" });
+          reply.code(400).send({
+            message: "digest query parameter is required for an untagged image",
+          });
+          return;
+        }
+
+        await queueImageDeletions(prisma, {
+          repository,
+          tag,
+          ...(digest && { digest }),
+        });
         deletionsQueuedTotal.inc({ source: "single" });
 
         reply.code(200).send({ ok: true });
@@ -264,24 +324,38 @@ export function router(fastify: FastifyInstance) {
 
       app.delete("/images/all", async (request, reply) => {
         const prisma = request.server.prisma;
-        const images = await prisma.image.findMany({
-          select: { repository: true, tag: true },
-        });
-        const unique = [
-          ...new Map(
-            images.map(img => [imageKey(img.repository, img.tag), img]),
-          ).values(),
-        ];
-
-        for (const { repository, tag } of unique) {
-          await queueImageDeletion(prisma, repository, tag);
-        }
+        const count = await queueImageDeletions(prisma, {});
 
         cleanAllTotal.inc();
-        cleanAllImagesQueued.observe(unique.length);
-        deletionsQueuedTotal.inc({ source: "all" }, unique.length);
+        cleanAllImagesQueued.observe(count);
+        deletionsQueuedTotal.inc({ source: "all" }, count);
 
-        reply.code(200).send({ ok: true, count: unique.length });
+        reply.code(200).send({ ok: true, count });
+      });
+
+      app.post("/images/deletion/ack", async (request, reply) => {
+        const prisma = request.server.prisma;
+        const hostname = request.headers.hostname;
+        const commands: unknown = request.body;
+        if (
+          typeof hostname !== "string" ||
+          !Array.isArray(commands) ||
+          !commands.every(isImageDeletion)
+        ) {
+          validationErrorsTotal.inc({ route: "/api/images/deletion/ack" });
+          reply.code(400).send({
+            message: "hostname header and a list of deletions are required",
+          });
+          return;
+        }
+
+        for (const { repository, tag, digest } of commands) {
+          await prisma.pendingDeletion.deleteMany({
+            where: { node: { hostname }, repository, tag, digest },
+          });
+        }
+
+        reply.code(200).send({ ok: true });
       });
 
       app.post("/images/pull", async (request, reply) => {

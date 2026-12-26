@@ -1,9 +1,9 @@
-use log::{error, info, warn};
+use log::{error, info};
 use serde::Deserialize;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use crate::api::ImageInfo;
+use crate::api::{ImageDeletion, ImageInfo};
 
 #[derive(Debug, Deserialize)]
 struct CrictlImages {
@@ -21,11 +21,29 @@ struct CrictlImage {
     size: serde_json::Value,
 }
 
-pub fn execute_list_image_command() -> Result<String, std::io::Error> {
-    list_images_with("/usr/local/bin/crictl-images")
+// No serde default here: an unexpected format must fail, not look like "nothing in use".
+#[derive(Debug, Deserialize)]
+struct CrictlContainers {
+    containers: Vec<CrictlContainer>,
 }
 
-fn list_images_with(program: &str) -> Result<String, std::io::Error> {
+#[derive(Debug, Deserialize)]
+struct CrictlContainer {
+    #[serde(rename = "imageRef")]
+    image_ref: String,
+    image: CrictlContainerImage,
+}
+
+#[derive(Debug, Deserialize)]
+struct CrictlContainerImage {
+    image: String,
+}
+
+pub fn execute_list_image_command() -> Result<String, std::io::Error> {
+    run_command("/usr/local/bin/crictl-images")
+}
+
+fn run_command(program: &str) -> Result<String, std::io::Error> {
     let output = Command::new(program).output()?;
     if !output.status.success() {
         return Err(std::io::Error::other(format!(
@@ -73,38 +91,118 @@ pub fn parse_images(output: &str) -> Vec<ImageInfo> {
     images
 }
 
-pub fn execute_remove_image_command(repository: &str, tag: &str) -> Result<(), std::io::Error> {
-    let image_ref = format!("{repository}:{tag}");
-    let images = parse_images(&execute_list_image_command()?);
-    let Some(image) = images
-        .iter()
-        .find(|img| img.repository == repository && img.tag == tag)
-    else {
-        warn!("Image {} is not present on this node, skipping", image_ref);
-        return Ok(());
-    };
-
-    let output = Command::new("/usr/local/bin/crictl-rmi")
-        .arg(&image.digest)
-        .output()?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    if output.status.success() {
-        info!("Successfully requested removal of image {} ({})", image_ref, image.digest);
-    } else {
-        error!(
-            "Failed to remove image {} ({}) status={}: {} {}",
-            image_ref,
-            image.digest,
-            output.status,
-            stdout.trim(),
-            stderr.trim()
-        );
+/// Runs the deletions and returns the ones that are settled, to acknowledge.
+/// Failed removals are left out, so the server sends them again.
+pub fn execute_remove_images_command(
+    deletions: Vec<ImageDeletion>,
+) -> Result<Vec<ImageDeletion>, std::io::Error> {
+    if deletions.is_empty() {
+        return Ok(deletions);
     }
 
+    let images = parse_images(&execute_list_image_command()?);
+    let sandboxes = parse_sandbox_images(&run_command("/usr/local/bin/crictl-sandboxes")?)?;
+
+    let mut digests: Vec<&str> = deletions.iter().map(|d| d.digest.as_str()).collect();
+    digests.sort_unstable();
+    digests.dedup();
+
+    let mut failed: Vec<String> = Vec::new();
+    for digest in digests {
+        // Listed again for each image: a container may have started since the last removal.
+        let result = run_command("/usr/local/bin/crictl-ps")
+            .and_then(|output| parse_container_images(&output))
+            .and_then(|containers| {
+                match removal_blocker(digest, &images, &deletions, &containers, &sandboxes) {
+                    Some(reason) => {
+                        info!("Keeping image {}: {}", digest, reason);
+                        Ok(())
+                    }
+                    None => remove_image(digest),
+                }
+            });
+        if let Err(e) = result {
+            error!("Failed to remove image {}: {}", digest, e);
+            failed.push(digest.to_string());
+        }
+    }
+
+    Ok(deletions
+        .into_iter()
+        .filter(|d| !failed.contains(&d.digest))
+        .collect())
+}
+
+/// Why an image must stay on the node. containerd itself refuses nothing: it removes
+/// images in use, and removing one tag removes every tag of the same image.
+fn removal_blocker(
+    digest: &str,
+    images: &[ImageInfo],
+    deletions: &[ImageDeletion],
+    containers: &[String],
+    sandboxes: &[String],
+) -> Option<String> {
+    let mut tags = images.iter().filter(|img| img.digest == digest).peekable();
+    if tags.peek().is_none() {
+        return Some("not present on this node".to_string());
+    }
+    if containers.iter().any(|id| id == digest) {
+        return Some("used by a running container".to_string());
+    }
+    for img in tags {
+        let image_ref = format!("{}:{}", img.repository, img.tag);
+        if sandboxes.contains(&image_ref) {
+            return Some("used by the pod sandboxes".to_string());
+        }
+        let requested = deletions.iter().any(|d| {
+            d.digest == digest && d.repository == img.repository && d.tag == img.tag
+        });
+        if !requested {
+            return Some(format!("{image_ref} is the same image and must stay"));
+        }
+    }
+    None
+}
+
+fn remove_image(digest: &str) -> Result<(), std::io::Error> {
+    let output = Command::new("/usr/local/bin/crictl-rmi")
+        .arg(digest)
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    info!("Removed image {}", digest);
     Ok(())
+}
+
+fn parse_container_images(output: &str) -> Result<Vec<String>, std::io::Error> {
+    let parsed: CrictlContainers = serde_json::from_str(output)?;
+    Ok(parsed
+        .containers
+        .into_iter()
+        .flat_map(|c| [c.image_ref, c.image.image])
+        .collect())
+}
+
+/// crictl prints one object for a single sandbox, and an array for several.
+fn parse_sandbox_images(output: &str) -> Result<Vec<String>, std::io::Error> {
+    let sandboxes = match serde_json::from_str(output)? {
+        serde_json::Value::Array(sandboxes) => sandboxes,
+        sandbox => vec![sandbox],
+    };
+    sandboxes
+        .iter()
+        .map(|sandbox| {
+            sandbox["info"]["image"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| std::io::Error::other("pod sandbox without an image"))
+        })
+        .collect()
 }
 
 pub fn execute_pull_image_command(repository: &str, tag: &str) -> Result<(), std::io::Error> {
@@ -242,12 +340,70 @@ mod tests {
 
     #[test]
     fn list_images_fails_when_the_command_fails() {
-        assert!(list_images_with("false").is_err());
-        assert!(list_images_with("/does/not/exist").is_err());
+        assert!(run_command("false").is_err());
+        assert!(run_command("/does/not/exist").is_err());
     }
 
     #[test]
     fn parse_images_returns_empty_on_invalid_json() {
         assert!(parse_images("not-json").is_empty());
+    }
+
+    fn image(repository: &str, tag: &str, digest: &str) -> ImageInfo {
+        ImageInfo {
+            repository: repository.into(),
+            tag: tag.into(),
+            digest: digest.into(),
+            size: "1MB".into(),
+            date: "".into(),
+        }
+    }
+
+    fn deletion(repository: &str, tag: &str, digest: &str) -> ImageDeletion {
+        ImageDeletion {
+            repository: repository.into(),
+            tag: tag.into(),
+            digest: digest.into(),
+        }
+    }
+
+    #[test]
+    fn removal_is_blocked_only_when_the_image_must_stay() {
+        let images = [
+            image("app", "v1", "sha256:app"),
+            image("app", "latest", "sha256:app"),
+            image("docker.io/pause", "3.6", "sha256:pause"),
+        ];
+        let v1 = deletion("app", "v1", "sha256:app");
+        let latest = deletion("app", "latest", "sha256:app");
+        let pause = deletion("docker.io/pause", "3.6", "sha256:pause");
+        let blocker = |digest: &str, deletions: &[ImageDeletion], containers: &[&str]| {
+            let containers: Vec<String> = containers.iter().map(|c| c.to_string()).collect();
+            let sandboxes = ["docker.io/pause:3.6".to_string()];
+            removal_blocker(digest, &images, deletions, &containers, &sandboxes)
+        };
+
+        let both = [v1, latest];
+        assert_eq!(blocker("sha256:app", &both, &["sha256:other"]), None);
+        assert!(blocker("sha256:app", &both, &["sha256:app"]).is_some());
+        assert!(blocker("sha256:app", &both[..1], &[]).is_some());
+        assert!(blocker("sha256:pause", &[pause], &[]).is_some());
+        assert!(blocker("sha256:gone", &[], &[]).is_some());
+    }
+
+    #[test]
+    fn parse_container_images_reads_ids_and_rejects_unknown_formats() {
+        let json = r#"{"containers":[{"imageRef":"sha256:a","image":{"image":"sha256:b"}}]}"#;
+        assert_eq!(parse_container_images(json).unwrap(), ["sha256:a", "sha256:b"]);
+        assert!(parse_container_images("{}").is_err());
+        assert!(parse_container_images("").is_err());
+    }
+
+    #[test]
+    fn parse_sandbox_images_accepts_one_or_several_sandboxes() {
+        let one = r#"{"info":{"image":"pause:3.6"}}"#;
+        assert_eq!(parse_sandbox_images(one).unwrap(), ["pause:3.6"]);
+        assert_eq!(parse_sandbox_images(&format!("[{one},{one}]")).unwrap().len(), 2);
+        assert!(parse_sandbox_images(r#"{"info":{}}"#).is_err());
     }
 }

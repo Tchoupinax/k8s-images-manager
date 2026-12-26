@@ -8,20 +8,6 @@ export async function cleanupStaleNodes(prisma: PrismaClient) {
   });
 }
 
-export async function cleanupDeletions(prisma: PrismaClient) {
-  const pending = await prisma.pendingDeletion.findMany();
-  for (const { repository, tag } of pending) {
-    const count = await prisma.image.count({
-      where: { repository, tag },
-    });
-    if (count === 0) {
-      await prisma.pendingDeletion.deleteMany({
-        where: { repository, tag },
-      });
-    }
-  }
-}
-
 export async function cleanupPulls(prisma: PrismaClient) {
   const pending = await prisma.pendingPull.findMany();
   const nodeCount = await prisma.node.count();
@@ -50,6 +36,5 @@ export async function cleanupPulls(prisma: PrismaClient) {
 
 export async function runMaintenance(prisma: PrismaClient) {
   await cleanupStaleNodes(prisma);
-  await cleanupDeletions(prisma);
   await cleanupPulls(prisma);
 }

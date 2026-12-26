@@ -1,0 +1,6 @@
+#!/usr/bin/env sh
+set -eu
+endpoint=unix:///run/k3s/containerd/containerd.sock
+ids=$(/usr/local/bin/crictl --runtime-endpoint "$endpoint" pods --state ready -q)
+# shellcheck disable=SC2086 # one argument per sandbox id
+exec /usr/local/bin/crictl --runtime-endpoint "$endpoint" inspectp -o json $ids

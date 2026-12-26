@@ -4,7 +4,7 @@ import { testWithApp } from "./test-with-app.mts";
 
 type RegisterBody = {
   ok: boolean;
-  deletions: Array<{ repository: string; tag: string }>;
+  deletions: Array<{ repository: string; tag: string; digest: string }>;
   pulls: Array<{ repository: string; tag: string }>;
 };
 
@@ -61,7 +61,7 @@ describe("e2e agent workflows", () => {
 
       const mid = await registerBody(inject, "wf-node-a", [image]);
       expect(mid.deletions).toEqual([
-        { repository: image.repository, tag: image.tag },
+        { repository: image.repository, tag: image.tag, digest: image.digest },
       ]);
 
       await register(inject, "wf-node-a", []);
@@ -96,7 +96,7 @@ describe("e2e agent workflows", () => {
 
       expect(nodeA.deletions).toEqual(nodeB.deletions);
       expect(nodeA.deletions).toEqual([
-        { repository: image.repository, tag: image.tag },
+        { repository: image.repository, tag: image.tag, digest: image.digest },
       ]);
     });
   });
@@ -297,6 +297,86 @@ describe("e2e agent workflows", () => {
 
       await register(inject, "wf-node-a", []);
       expect(await prisma.pendingDeletion.count()).toBe(0);
+    });
+  });
+
+  const testImage = (repository: string, tag: string, digest: string) => ({
+    repository,
+    tag,
+    digest,
+    size: "1MB",
+    date: new Date().toISOString(),
+  });
+
+  it("clean all sends each node the images it holds", async () => {
+    await testWithApp(async ({ inject }) => {
+      const onlyA = testImage("only-a", "v1", "sha256:a");
+      const onlyB = testImage("only-b", "v1", "sha256:b");
+      await register(inject, "wf-node-a", [onlyA]);
+      await register(inject, "wf-node-b", [onlyB]);
+
+      await inject({ method: "DELETE", url: "/api/images/all" });
+
+      const nodeA = await registerBody(inject, "wf-node-a", [onlyA]);
+      const nodeB = await registerBody(inject, "wf-node-b", [onlyB]);
+      expect(nodeA.deletions.map(d => d.repository)).toEqual(["only-a"]);
+      expect(nodeB.deletions.map(d => d.repository)).toEqual(["only-b"]);
+    });
+  });
+
+  it("does not delete an image again once the node acknowledged it", async () => {
+    await testWithApp(async ({ inject }) => {
+      const image = testImage("repulled", "v1", "sha256:r");
+      await register(inject, "wf-node-a", [image]);
+      await register(inject, "wf-node-b", [image]);
+      await inject({ method: "DELETE", url: "/api/images/all" });
+
+      const { deletions } = await registerBody(inject, "wf-node-a", [image]);
+      const ack = await inject({
+        method: "POST",
+        url: "/api/images/deletion/ack",
+        headers: { hostname: "wf-node-a", "content-type": "application/json" },
+        payload: JSON.stringify(deletions),
+      });
+      expect(ack.statusCode).toBe(200);
+
+      expect((await registerBody(inject, "wf-node-a", [image])).deletions).toEqual([]);
+      expect((await registerBody(inject, "wf-node-b", [image])).deletions).toHaveLength(1);
+    });
+  });
+
+  it("rejects a deletion ack without a digest", async () => {
+    await testWithApp(async ({ inject, prisma }) => {
+      await register(inject, "wf-node-a", [testImage("app", "v1", "sha256:a")]);
+      await inject({ method: "DELETE", url: "/api/images/all" });
+
+      const ack = await inject({
+        method: "POST",
+        url: "/api/images/deletion/ack",
+        headers: { hostname: "wf-node-a", "content-type": "application/json" },
+        payload: JSON.stringify([{ repository: "app", tag: "v1" }]),
+      });
+      expect(ack.statusCode).toBe(400);
+      expect(await prisma.pendingDeletion.count()).toBe(1);
+    });
+  });
+
+  it("deletes only the targeted untagged image", async () => {
+    await testWithApp(async ({ inject }) => {
+      const images = ["sha256:1", "sha256:2"].map(d => testImage("<none>", "<none>", d));
+      await register(inject, "wf-node-a", images);
+
+      const query = { repository: "<none>", tag: "<none>" };
+      const refused = await inject({ method: "DELETE", url: "/api/images", query });
+      expect(refused.statusCode).toBe(400);
+
+      await inject({
+        method: "DELETE",
+        url: "/api/images",
+        query: { ...query, digest: "sha256:2" },
+      });
+      const { deletions } = await registerBody(inject, "wf-node-a", images);
+      expect(deletions.map(d => d.digest)).toEqual(["sha256:2"]);
     });
   });
 });
