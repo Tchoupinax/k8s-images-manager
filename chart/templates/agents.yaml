@@ -56,8 +56,12 @@ spec:
           {{- toYaml $command | nindent 10 }}
 
         volumeMounts:
-        - name: containerd-socket
-          mountPath: /run/k3s/containerd/containerd.sock
+        # The directory, not the socket: k3s recreates the socket when it restarts,
+        # and a mount of the file would keep pointing at the old one.
+        - name: containerd-dir
+          mountPath: /run/k3s/containerd
+          readOnly: true
+          mountPropagation: HostToContainer
 
         {{- with .Values.agents.resources }}
         resources:
@@ -86,9 +90,10 @@ spec:
           {{- end }}
 
       volumes:
-      - name: containerd-socket
+      - name: containerd-dir
         hostPath:
-          path: /run/k3s/containerd/containerd.sock
+          path: /run/k3s/containerd
+          type: Directory
 
       {{- with .Values.agents.nodeSelector }}
       nodeSelector:
