@@ -10,6 +10,6 @@
     "watch": "SERVER_URL=http://127.0.0.1:9999 cargo run"
   },
   "devDependencies": {
-    "nodemon": "3.1.14"
+    "nodemon": "3.1.15"
   }
 }
